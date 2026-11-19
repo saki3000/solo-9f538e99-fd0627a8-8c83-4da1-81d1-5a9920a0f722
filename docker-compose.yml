@@ -1,10 +1,18 @@
 name: dns-duty
 
-# Three roles share one image and one SQLite state plane on the `dnsdata`
-# volume:
-#   auth     -- local authoritative endpoint for the fixed domain (UDP 5354)
-#   resolver -- caching/serve-stale UDP resolver (UDP 5353, published)
-#   web      -- FastAPI operations console (HTTP 8000, published)
+# Split-horizon deployment. Three roles share one image and one SQLite state
+# plane on the `dnsdata` volume:
+#   auth     -- authoritative endpoint, one UDP socket per view
+#               (5354 factory, 5355 office)
+#   resolver -- caching/serve-stale UDP resolver (UDP 5353, published),
+#               chooses the view from the client's UDP source address
+#   web      -- FastAPI operations console (HTTP 8000, published); its two
+#               demo clients use distinct source addresses, one on each
+#               network, so both views can be exercised with real traffic.
+#
+# Two bridge networks give the web console two source addresses:
+#   factory_net 172.31.10.0/24 -- factory client .10 (inside the factory CIDR)
+#   office_net  172.31.20.0/24 -- office  client .10 (outside the factory CIDR)
 
 services:
   auth:
@@ -13,9 +21,17 @@ services:
     environment:
       DB_PATH: /data/app.db
       FIXED_DOMAIN: service.example
-      AUTH_PORT: "5354"
+      AUTH_PORT_FACTORY: "5354"
+      AUTH_PORT_OFFICE: "5355"
+      DEFAULT_IP_FACTORY: "10.10.1.10"
+      DEFAULT_IP_OFFICE: "192.0.2.10"
     volumes:
       - dnsdata:/data
+    networks:
+      factory_net:
+        ipv4_address: 172.31.10.2
+      office_net:
+        ipv4_address: 172.31.20.2
     restart: unless-stopped
 
   resolver:
@@ -26,7 +42,8 @@ services:
       FIXED_DOMAIN: service.example
       RESOLVER_PORT: "5353"
       AUTH_HOST: auth
-      AUTH_PORT: "5354"
+      AUTH_PORT_FACTORY: "5354"
+      AUTH_PORT_OFFICE: "5355"
       FRESH_TTL: "5"        # successful answers are fresh for 5s
       STALE_WINDOW: "20"    # stale A usable at most 20s past expiry
       UPSTREAM_TIMEOUT: "2" # seconds waiting for the authoritative endpoint
@@ -34,6 +51,11 @@ services:
       - "5353:5353/udp"
     volumes:
       - dnsdata:/data
+    networks:
+      factory_net:
+        ipv4_address: 172.31.10.3
+      office_net:
+        ipv4_address: 172.31.20.3
     depends_on:
       - auth
     restart: unless-stopped
@@ -47,14 +69,38 @@ services:
       WEB_PORT: "8000"
       RESOLVER_HOST: resolver
       RESOLVER_PORT: "5353"
+      # Demo client source addresses: the factory client's address is inside
+      # the registered factory CIDR, the office client's is not.
+      FACTORY_CLIENT: "172.31.10.10"
+      OFFICE_CLIENT: "172.31.20.10"
+      DEFAULT_FACTORY_CIDR: "172.31.10.0/24"
     ports:
       - "8000:8000"
     volumes:
       - dnsdata:/data
+    networks:
+      factory_net:
+        ipv4_address: 172.31.10.10
+      office_net:
+        ipv4_address: 172.31.20.10
     depends_on:
       - resolver
       - auth
     restart: unless-stopped
+
+networks:
+  factory_net:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.31.10.0/24
+  office_net:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.31.20.0/24
 
 volumes:
   dnsdata:

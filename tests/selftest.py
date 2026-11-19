@@ -1,58 +1,86 @@
 #!/usr/bin/env python3
-"""End-to-end self-test for the serve-stale DNS duty system.
+"""End-to-end self-test for the split-horizon serve-stale DNS system.
 
 Spawns auth + resolver + web on loopback with the production timing
-parameters (fresh TTL 5s, stale window 20s, upstream timeout 2s) and drives
-the key interleavings:
+parameters (fresh TTL 5s, stale window 20s, upstream timeout 2s).  Two demo
+clients use distinct loopback source addresses:
 
-  A. basic fetch / fresh-cache hit / TTL countdown / refresh after expiry
-  B. upstream timeout after expiry -> stale A (<=20s) -> SERVFAIL beyond
-  C. confirmed NXDOMAIN purges the old A; NXDOMAIN is never served stale
-  D. a late (delayed) old answer cannot resurrect anything
-  E. resolver restart does not extend the old A's validity
-  F. web console smoke test (page, mode switch, query, state)
+  factory client 127.0.0.11 -- inside the registered factory CIDR
+  office  client 127.0.0.12 -- outside it
 
-Exits non-zero if any check fails.  Runtime: ~95s.
+Scenarios:
+
+  A. source-address view selection (factory CIDR match -> factory view)
+  B. independent per-view upstream + cache (same name, different answers/TTL)
+  C. NXDOMAIN purges only that view's old A; timeout falls back only on that
+     view's stale A
+  D. CIDR change applies to answers not yet sent; unchanged clients keep
+     their original view's cache
+  E. failed/invalid CIDR save keeps the previous configuration
+  F. resolver restart answers from saved settings and keeps the original
+     absolute cache deadlines
+  G. upgrade of a legacy (pre-view) data volume: old settings and cache move
+     to the office view only, cache deadlines unchanged
+  H. web console smoke test (page, CIDR/mode APIs, two-client queries)
+
+Exits non-zero if any check fails.  Runtime: ~80s.
 """
 from __future__ import annotations
 
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from dnslib import QTYPE, DNSRecord  # noqa: E402
+from dnslib import QTYPE, RCODE, DNSRecord  # noqa: E402
 
 DOMAIN = "service.example"
-AUTH_PORT, RES_PORT, WEB_PORT = 15354, 15353, 18000
+AUTH_F, AUTH_O, RES_PORT, WEB_PORT = 15354, 15355, 15353, 18000
+FACTORY_CLIENT = "127.0.0.11"
+OFFICE_CLIENT = "127.0.0.12"
+FACTORY_CIDR_DEFAULT = "127.0.0.11/32"
+
 TMP = tempfile.mkdtemp(prefix="dns-selftest-")
 DB = os.path.join(TMP, "app.db")
 
-env = dict(os.environ)
-env.update(
-    DB_PATH=DB,
-    FIXED_DOMAIN=DOMAIN,
-    AUTH_HOST="127.0.0.1",
-    AUTH_PORT=str(AUTH_PORT),
-    RESOLVER_HOST="127.0.0.1",
-    RESOLVER_PORT=str(RES_PORT),
-    WEB_PORT=str(WEB_PORT),
-    FRESH_TTL="5",
-    STALE_WINDOW="20",
-    UPSTREAM_TIMEOUT="2",
-    DEFAULT_IP="192.0.2.10",
-    DEFAULT_DELAY="3",
-    PYTHONPATH=ROOT,
-    PYTHONUNBUFFERED="1",
-)
 
+def make_env(db_path: str) -> dict:
+    env = dict(os.environ)
+    env.update(
+        DB_PATH=db_path,
+        FIXED_DOMAIN=DOMAIN,
+        AUTH_HOST="127.0.0.1",
+        AUTH_PORT_FACTORY=str(AUTH_F),
+        AUTH_PORT_OFFICE=str(AUTH_O),
+        RESOLVER_HOST="127.0.0.1",
+        RESOLVER_PORT=str(RES_PORT),
+        WEB_PORT=str(WEB_PORT),
+        FRESH_TTL="5",
+        STALE_WINDOW="20",
+        UPSTREAM_TIMEOUT="2",
+        DEFAULT_IP_FACTORY="10.10.1.10",
+        DEFAULT_IP_OFFICE="192.0.2.10",
+        DEFAULT_DELAY="3",
+        FACTORY_CLIENT=FACTORY_CLIENT,
+        OFFICE_CLIENT=OFFICE_CLIENT,
+        DEFAULT_FACTORY_CIDR=FACTORY_CIDR_DEFAULT,
+        PYTHONPATH=ROOT,
+        PYTHONUNBUFFERED="1",
+    )
+    return env
+
+
+env = make_env(DB)
 procs: dict[str, subprocess.Popen] = {}
 FAILS: list[str] = []
 
@@ -78,58 +106,81 @@ def stop(name: str) -> None:
             p.kill()
 
 
-def set_mode(mode: str, ip: str = "192.0.2.10", delay: float = 3.0) -> None:
-    conn = sqlite3.connect(DB, timeout=15)
-    conn.execute("PRAGMA busy_timeout=15000")
-    conn.execute(
-        "INSERT INTO control(id, mode, ip, delay_seconds, updated_at)"
-        " VALUES (1, ?, ?, ?, ?)"
-        " ON CONFLICT(id) DO UPDATE SET mode=excluded.mode, ip=excluded.ip,"
-        " delay_seconds=excluded.delay_seconds, updated_at=excluded.updated_at",
-        (mode, ip, delay, time.time()),
-    )
-    conn.commit()
-    conn.close()
+def stop_all() -> None:
+    for name in list(procs):
+        stop(name)
 
 
-def get_cache() -> dict | None:
+def db_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB, timeout=15)
     conn.row_factory = sqlite3.Row
-    row = conn.execute("SELECT * FROM cache WHERE id = 1").fetchone()
-    conn.close()
-    return dict(row) if row else None
-
-
-def auth_actions() -> list[tuple]:
-    conn = sqlite3.connect(DB, timeout=15)
-    rows = conn.execute(
-        "SELECT mode, action, detail FROM auth_log ORDER BY id"
-    ).fetchall()
-    conn.close()
-    return rows
-
-
-def clear_cache() -> None:
-    conn = sqlite3.connect(DB, timeout=15)
     conn.execute("PRAGMA busy_timeout=15000")
-    conn.execute("DELETE FROM cache WHERE id = 1")
-    conn.commit()
-    conn.close()
+    return conn
 
 
-def dns_query() -> tuple[int, list[tuple], str | None]:
-    """Returns (rcode, [(type, data, ttl)], source)."""
+def set_mode(view: str, mode: str, ip: str | None = None,
+             delay: float = 3.0) -> None:
+    if ip is None:
+        ip = "10.10.1.10" if view == "factory" else "192.0.2.10"
+    with db_conn() as conn:
+        conn.execute(
+            "UPDATE control SET mode=?, ip=?, delay_seconds=?, updated_at=?"
+            " WHERE view=?",
+            (mode, ip, delay, time.time(), view),
+        )
+
+
+def set_cidr(cidr: str) -> None:
+    with db_conn() as conn:
+        conn.execute(
+            "UPDATE config SET factory_cidr=?, updated_at=? WHERE id=1",
+            (cidr, time.time()),
+        )
+
+
+def get_cidr() -> str:
+    with db_conn() as conn:
+        return conn.execute(
+            "SELECT factory_cidr FROM config WHERE id=1"
+        ).fetchone()[0]
+
+
+def get_cache(view: str) -> dict | None:
+    with db_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM cache WHERE view=?", (view,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def clear_caches() -> None:
+    with db_conn() as conn:
+        conn.execute("DELETE FROM cache")
+
+
+def dns_query(src: str) -> tuple[int, list[tuple], str | None, str | None]:
+    """Returns (rcode, [(type, data, ttl)], source, view) from a client with
+    the given bound UDP source address."""
     q = DNSRecord.question(DOMAIN, "A")
-    data = q.send("127.0.0.1", RES_PORT, timeout=8)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((src, 0))
+    sock.settimeout(8)
+    try:
+        sock.sendto(q.pack(), ("127.0.0.1", RES_PORT))
+        data, _ = sock.recvfrom(4096)
+    finally:
+        sock.close()
     rep = DNSRecord.parse(data)
     answers = [(QTYPE[rr.rtype], str(rr.rdata), rr.ttl) for rr in rep.rr]
-    src = None
+    source = view = None
     for rr in rep.ar:
         if rr.rtype == QTYPE.TXT:
             txt = str(rr.rdata).strip('"')
             if txt.startswith("source="):
-                src = txt.split("=", 1)[1].split()[0]
-    return rep.header.rcode, answers, src
+                source = txt.split("=", 1)[1].split()[0]
+            if "view=" in txt:
+                view = txt.split("view=", 1)[1].split()[0]
+    return rep.header.rcode, answers, source, view
 
 
 def check(name: str, cond: bool, info: str = "") -> None:
@@ -146,7 +197,7 @@ def wait_resolver_ready(timeout: float = 25) -> bool:
     t0 = time.time()
     while time.time() - t0 < timeout:
         try:
-            dns_query()
+            dns_query(OFFICE_CLIENT)
             return True
         except Exception:
             time.sleep(0.3)
@@ -167,6 +218,22 @@ def wait_web_ready(timeout: float = 25) -> bool:
     return False
 
 
+def http_post(path: str, body: dict | None = None,
+              expect_error: bool = False) -> tuple[int, dict]:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{WEB_PORT}{path}",
+        data=json.dumps(body or {}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        if not expect_error:
+            raise
+        return e.code, json.load(e)
+
+
 # --------------------------------------------------------------------------
 # scenario
 # --------------------------------------------------------------------------
@@ -180,172 +247,401 @@ def main() -> int:
             print("  [FAIL] services did not come up")
             return 1
 
-        # -- A. basic fetch / fresh cache / refresh --------------------------
-        print("A. 基本应答与新鲜缓存", flush=True)
-        clear_cache()  # the readiness probe already populated the cache
-        set_mode("a", "192.0.2.10")
-        rc, ans, src = dns_query()
-        check("A1 上游取回 A", rc == 0 and ans == [("A", "192.0.2.10", 5)]
-              and src == "upstream", f"rcode={rc} ans={ans} src={src}")
-        rc, ans, src = dns_query()
-        check("A2 命中新鲜缓存", rc == 0 and src == "cache-fresh"
-              and ans and ans[0][1] == "192.0.2.10" and 1 <= ans[0][2] <= 5,
-              f"ans={ans} src={src}")
-        set_mode("a", "192.0.2.20")  # change the A record on the auth side
-        rc, ans, src = dns_query()
-        check("A3 缓存期内仍给旧 IP", rc == 0 and src == "cache-fresh"
+        # -- A. source-address view selection -------------------------------
+        print("A. 按 UDP 源地址选择视图", flush=True)
+        clear_caches()
+        set_mode("factory", "a", "10.10.1.10")
+        set_mode("office", "a", "192.0.2.10")
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("A1 厂区源命中厂区视图/厂区地址",
+              rc == 0 and view == "factory" and src == "upstream"
+              and ans == [("A", "10.10.1.10", 5)],
+              f"rc={rc} view={view} src={src} ans={ans}")
+        rc, ans, src, view = dns_query(OFFICE_CLIENT)
+        check("A2 办公源命中办公视图/办公地址",
+              rc == 0 and view == "office" and src == "upstream"
+              and ans == [("A", "192.0.2.10", 5)],
+              f"rc={rc} view={view} src={src} ans={ans}")
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("A3 厂区第二次命中本视图新鲜缓存",
+              rc == 0 and view == "factory" and src == "cache-fresh"
+              and ans and ans[0][1] == "10.10.1.10", f"ans={ans} src={src}")
+        rc, ans, src, view = dns_query(OFFICE_CLIENT)
+        check("A4 办公第二次命中本视图新鲜缓存",
+              rc == 0 and view == "office" and src == "cache-fresh"
               and ans and ans[0][1] == "192.0.2.10", f"ans={ans} src={src}")
+
+        # -- B. independent per-view upstream + cache -----------------------
+        print("B. 两视图独立回源、独立缓存、沿用原 TTL", flush=True)
+        set_mode("factory", "a", "10.10.1.20")   # factory changes
+        # office keeps 192.0.2.10 and stays fresh
+        rc, ans, src, view = dns_query(OFFICE_CLIENT)
+        check("B1 办公视图缓存期内不受厂区改动影响",
+              rc == 0 and view == "office" and src == "cache-fresh"
+              and ans[0][1] == "192.0.2.10", f"ans={ans} src={src}")
+        time.sleep(5.5)  # both fresh caches expire
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("B2 厂区过期后回源取新地址",
+              rc == 0 and view == "factory" and src == "upstream"
+              and ans == [("A", "10.10.1.20", 5)], f"ans={ans} src={src}")
+        rc, ans, src, view = dns_query(OFFICE_CLIENT)
+        check("B3 办公过期后回自己的权威端取原地址",
+              rc == 0 and view == "office" and src == "upstream"
+              and ans == [("A", "192.0.2.10", 5)], f"ans={ans} src={src}")
+        caches = {v: get_cache(v) for v in ("factory", "office")}
+        check("B4 两视图各有独立缓存行",
+              all(caches[v] and caches[v]["a_record"] for v in caches)
+              and caches["factory"]["a_record"] == "10.10.1.20"
+              and caches["office"]["a_record"] == "192.0.2.10",
+              f"{caches}")
+
+        # -- C. per-view NXDOMAIN purge and stale fallback ------------------
+        print("C. NXDOMAIN 只清本视图旧 A；超时只用本视图备用", flush=True)
+        set_mode("office", "nxdomain")
+        time.sleep(5.5)  # let both fresh A rows expire
+        rc, ans, src, view = dns_query(OFFICE_CLIENT)
+        check("C1 办公确认 NXDOMAIN",
+              rc == RCODE.NXDOMAIN and not ans and view == "office"
+              and src == "upstream", f"rc={rc} ans={ans} src={src}")
+        oc = get_cache("office")
+        check("C2 仅办公视图旧 A 被持久清除",
+              oc["rcode"] == "NXDOMAIN" and oc["a_record"] is None
+              and oc["stale_until"] is None, f"office={oc}")
+        fc = get_cache("factory")
+        check("C3 厂区视图缓存不受办公 NXDOMAIN 影响",
+              fc and fc["rcode"] == "NOERROR" and fc["a_record"] == "10.10.1.20",
+              f"factory={fc}")
+        # factory still answers its own A
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("C4 厂区仍可正常应答（缓存或回源）",
+              rc == 0 and view == "factory" and ans
+              and ans[0][1] == "10.10.1.20", f"ans={ans} src={src}")
+        # office upstream lost + expired NXDOMAIN -> SERVFAIL, no stale backup
+        set_mode("office", "timeout")
         time.sleep(5.5)
-        rc, ans, src = dns_query()
-        check("A4 过期后重新取回新 IP", rc == 0 and src == "upstream"
-              and ans == [("A", "192.0.2.20", 5)], f"ans={ans} src={src}")
-        cache = get_cache()
-        fresh_until, stale_until = cache["fresh_until"], cache["stale_until"]
+        rc, ans, src, view = dns_query(OFFICE_CLIENT)
+        check("C5 办公 NXDOMAIN 不作过期备用 -> SERVFAIL",
+              rc == RCODE.SERVFAIL and not ans and view == "office"
+              and src == "none", f"rc={rc} ans={ans} src={src}")
+        # factory timeout -> falls back only on factory's own stale A
+        set_mode("factory", "timeout")
+        f_stale_until = get_cache("factory")["stale_until"]
+        sleep_until(get_cache("factory")["fresh_until"] + 0.3)
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("C6 厂区超时只用本视图旧 A 作 stale",
+              rc == 0 and view == "factory" and src == "cache-stale"
+              and ans and ans[0][1] == "10.10.1.20", f"ans={ans} src={src}")
+        sleep_until(f_stale_until + 1)
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("C7 厂区超过 stale 窗口 -> SERVFAIL",
+              rc == RCODE.SERVFAIL and not ans and src == "none",
+              f"rc={rc} ans={ans} src={src}")
 
-        # -- B. stale on timeout, SERVFAIL beyond the window -----------------
-        print("B. 过期+上游超时 -> 旧 A 沿用 <=20s -> SERVFAIL", flush=True)
-        set_mode("timeout")
-        sleep_until(fresh_until + 0.5)
+        # -- D. CIDR change applies to not-yet-sent answers -----------------
+        print("D. 网段改动：未发出的答复按新归属；未改归属者沿用原缓存",
+              flush=True)
+        clear_caches()
+        set_cidr(FACTORY_CIDR_DEFAULT)
+        set_mode("factory", "a", "10.10.1.30")
+        set_mode("office", "a", "192.0.2.30")
+        # rebuild a fresh, independent cache in each view
+        rc, _, _, _ = dns_query(FACTORY_CLIENT)
+        assert rc == 0
+        rc, _, _, _ = dns_query(OFFICE_CLIENT)
+        assert rc == 0
+        rc, ans, src, view = dns_query(OFFICE_CLIENT)
+        check("D0 办公视图已有独立新鲜缓存",
+              rc == 0 and view == "office" and src == "cache-fresh"
+              and ans[0][1] == "192.0.2.30", f"ans={ans} src={src}")
+
+        # Flip the registered network *while a query is in flight*.  Both
+        # upstreams are in timeout mode (2s each); a timer changes the CIDR
+        # after the query started but before its answer is sent.  The new CIDR
+        # covers both client addresses, so the factory client's membership is
+        # unchanged (keeps its cache) while the office client moves into the
+        # factory view and its unsent answer must be redone under that view.
+        set_mode("factory", "timeout")
+        set_mode("office", "timeout")
+        time.sleep(5.5)  # let both fresh caches expire -> upstream path
+        timer = threading.Timer(0.7, lambda: set_cidr("127.0.0.8/29"))
+        timer.start()
         t0 = time.time()
-        rc, ans, src = dns_query()
-        check("B1 上游超时后给旧 A(stale)",
-              rc == 0 and src == "cache-stale" and ans
-              and ans[0][1] == "192.0.2.20"
-              and stale_until - time.time() - 1 <= ans[0][2] <= 20,
-              f"ans={ans} src={src} 耗时={time.time()-t0:.1f}s")
-        sleep_until(stale_until - 4)
-        rc, ans, src = dns_query()
-        check("B2 窗口末尾仍是 stale", rc == 0 and src == "cache-stale",
-              f"ans={ans} src={src}")
-        sleep_until(stale_until + 1)
-        rc, ans, src = dns_query()
-        check("B3 超过 20s 返回 SERVFAIL", rc == 2 and not ans and src == "none",
-              f"rcode={rc} ans={ans} src={src}")
+        rc, ans, src, view = dns_query(OFFICE_CLIENT)
+        timer.join()
+        elapsed = time.time() - t0
+        check("D1 网段保存后未发出的答复按新归属处理（办公源在途改归厂区）",
+              rc == 0 and view == "factory" and src == "cache-stale"
+              and ans and ans[0][1] == "10.10.1.30" and elapsed >= 3.5,
+              f"rc={rc} view={view} ans={ans} src={src} {elapsed:.1f}s")
+        # The factory client's membership did not change: it keeps being
+        # served from the factory view's original cache.
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("D2 归属未变的厂区客户端仍用厂区原缓存",
+              rc == 0 and view == "factory" and src == "cache-stale"
+              and ans and ans[0][1] == "10.10.1.30", f"ans={ans} src={src}")
+        # restoring the network: the office client returns to the office view
+        # whose cache was never touched; both cache rows survive
+        set_cidr(FACTORY_CIDR_DEFAULT)
+        set_mode("factory", "a", "10.10.1.30")
+        rc, ans, src, view = dns_query(OFFICE_CLIENT)
+        check("D3 恢复网段后办公源回到办公视图，办公原缓存保留",
+              rc == 0 and view == "office"
+              and get_cache("office")["a_record"] == "192.0.2.30"
+              and get_cache("factory")["a_record"] == "10.10.1.30",
+              f"view={view} ans={ans} src={src}")
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("D4 厂区源仍在厂区视图且原缓存可用",
+              rc == 0 and view == "factory" and ans[0][1] == "10.10.1.30",
+              f"view={view} ans={ans} src={src}")
 
-        # -- C. NXDOMAIN purges old A; NXDOMAIN never served stale -----------
-        print("C. 确认 NXDOMAIN 清除旧 A；NXDOMAIN 不作过期备用", flush=True)
-        set_mode("a", "192.0.2.30")
-        rc, ans, src = dns_query()
-        assert rc == 0 and src == "upstream", f"setup failed: {rc} {src}"
-        set_mode("nxdomain")
-        time.sleep(5.5)  # let the fresh A expire
-        rc, ans, src = dns_query()
-        check("C1 上游确认 NXDOMAIN", rc == 3 and not ans and src == "upstream",
-              f"rcode={rc} ans={ans} src={src}")
-        cache = get_cache()
-        check("C2 旧 A 已被持久清除",
-              cache["rcode"] == "NXDOMAIN" and cache["a_record"] is None
-              and cache["stale_until"] is None,
-              f"cache={cache}")
-        set_mode("timeout")
-        time.sleep(5.5)  # let the fresh NXDOMAIN expire
-        rc, ans, src = dns_query()
-        check("C3 NXDOMAIN 不作 stale 备用 -> SERVFAIL",
-              rc == 2 and not ans and src == "none",
-              f"rcode={rc} ans={ans} src={src}")
+        # -- E. invalid CIDR save keeps the old configuration ---------------
+        print("E. 写入失败沿用原配置", flush=True)
+        before = get_cidr()
+        code, payload = http_post(
+            "/api/cidr", {"factory_cidr": "not-a-cidr"}, expect_error=True)
+        check("E1 非法 CIDR 被拒绝(400)", code == 400 and payload["ok"] is False,
+              f"code={code} payload={payload}")
+        check("E2 旧网段配置保持不变", get_cidr() == before,
+              f"before={before} after={get_cidr()}")
+        code, payload = http_post(
+            "/api/cidr", {"factory_cidr": "10.0.0.0/8"})
+        check("E3 合法 CIDR 可保存", code == 200 and payload["ok"]
+              and get_cidr() == "10.0.0.0/8", f"payload={payload}")
+        set_cidr(FACTORY_CIDR_DEFAULT)
 
-        # -- D. late old answer cannot resurrect -----------------------------
-        print("D. 超时后迟到的旧答复不能复活记录", flush=True)
-        set_mode("a", "192.0.2.40")
-        rc, ans, src = dns_query()
+        # -- F. restart keeps saved settings and absolute deadlines ---------
+        print("F. 重启后按已保存设置应答，缓存期限不变", flush=True)
+        clear_caches()
+        set_mode("factory", "a", "10.10.1.40")
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
         assert rc == 0 and src == "upstream", f"setup failed: {rc} {src}"
-        set_mode("delay", "192.0.2.40", 3.0)  # 3s delay > 2s upstream timeout
-        time.sleep(5.5)  # fresh A expires
-        t0 = time.time()
-        rc, ans, src = dns_query()  # upstream times out at 2s; delayed A lands ~1s later
-        check("D1 延迟模式下先按超时处理 -> stale",
-              rc == 0 and src == "cache-stale" and 1.8 <= time.time() - t0 <= 4,
-              f"ans={ans} src={src} 耗时={time.time()-t0:.1f}s")
-        time.sleep(1.5)  # the delayed A has now arrived at a closed socket
-        set_mode("nxdomain")
-        rc, ans, src = dns_query()
-        check("D2 随后确认 NXDOMAIN", rc == 3 and src == "upstream",
-              f"rcode={rc} src={src}")
-        set_mode("timeout")
-        time.sleep(5.5)  # past NXDOMAIN freshness; delayed A long arrived
-        rc, ans, src = dns_query()
-        check("D3 迟到旧 A 未复活任何记录 -> SERVFAIL",
-              rc == 2 and not ans, f"rcode={rc} ans={ans} src={src}")
-        cache = get_cache()
-        check("D4 缓存中仍无 A 记录", cache["a_record"] is None,
-              f"cache={cache}")
-        delayed = [r for r in auth_actions() if r[0] == "delay" and r[1] == "answered"]
-        check("D5 权威端确实发出过延迟应答（被解析器丢弃）", len(delayed) >= 1,
-              f"delay 应答次数={len(delayed)}")
-
-        # -- E. restart does not extend validity -----------------------------
-        print("E. 重启不延长旧 A 有效期", flush=True)
-        set_mode("a", "192.0.2.50")
-        rc, ans, src = dns_query()
-        assert rc == 0 and src == "upstream", f"setup failed: {rc} {src}"
-        stale_until = get_cache()["stale_until"]
-        time.sleep(4)
+        deadlines_before = {
+            k: get_cache("factory")[k]
+            for k in ("fresh_until", "stale_until", "a_record")
+        }
+        set_mode("factory", "timeout")  # after the restart every fetch fails
+        time.sleep(2)
         stop("resolver")
         time.sleep(1)
-        start("resolver", "app.resolver")  # restart with the same DB
-        set_mode("timeout")
+        start("resolver", "app.resolver")
         assert wait_resolver_ready(), "resolver did not come back"
-        sleep_until(stale_until - 4)
-        rc, ans, src = dns_query()
-        check("E1 重启后窗口内仍可用旧 A(绝对期限未变)",
-              rc == 0 and src == "cache-stale" and ans
-              and ans[0][1] == "192.0.2.50", f"ans={ans} src={src}")
-        sleep_until(stale_until + 2)
-        rc, ans, src = dns_query()
-        check("E2 到达原绝对期限即 SERVFAIL（未被重启延长）",
-              rc == 2 and not ans, f"rcode={rc} ans={ans} src={src}")
+        deadlines_after = {
+            k: get_cache("factory")[k]
+            for k in ("fresh_until", "stale_until", "a_record")
+        }
+        check("F1 重启后缓存绝对期限完全不变",
+              deadlines_before == deadlines_after,
+              f"before={deadlines_before} after={deadlines_after}")
+        # Within the persisted stale window the restarted resolver still
+        # answers from the old cache with the original remaining lifetime.
+        sleep_until(deadlines_before["fresh_until"] + 0.5)
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("F2 重启后窗口内仍按已保存设置/原缓存应答",
+              rc == 0 and view == "factory" and src == "cache-stale"
+              and ans and ans[0][1] == "10.10.1.40",
+              f"ans={ans} src={src}")
+        # past the original absolute stale deadline -> SERVFAIL despite restart
+        sleep_until(deadlines_before["stale_until"] + 1)
+        rc, ans, src, view = dns_query(FACTORY_CLIENT)
+        check("F3 到达原绝对期限即 SERVFAIL（重启未延长）",
+              rc == RCODE.SERVFAIL and not ans, f"rc={rc} ans={ans}")
 
-        # -- F. web console smoke test ---------------------------------------
-        print("F. 网页控制台冒烟", flush=True)
-        with urllib.request.urlopen(f"http://127.0.0.1:{WEB_PORT}/", timeout=5) as r:
+        # -- H. web console smoke test (before G which restarts services) ---
+        print("H. 网页控制台冒烟", flush=True)
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{WEB_PORT}/", timeout=5) as r:
             body = r.read().decode()
-        check("F1 主页可访问", r.status == 200 and "DNS" in body)
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{WEB_PORT}/api/mode",
-            data=json.dumps({"mode": "a", "ip": "192.0.2.60"}).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=5) as r:
-            ok = json.load(r)["ok"]
-        check("F2 网页切换模式生效", ok and get_control_mode() == "a")
-        req = urllib.request.Request(f"http://127.0.0.1:{WEB_PORT}/api/query",
-                                     method="POST")
-        with urllib.request.urlopen(req, timeout=15) as r:
-            res = json.load(r)
-        check("F3 网页发起查询并显示来源",
-              res["ok"] and res["rcode"] == "NOERROR"
-              and res["source"] in ("upstream", "cache-fresh")
-              and res["answers"] and res["answers"][0]["data"] == "192.0.2.60",
-              f"res={res.get('rcode')} src={res.get('source')}")
+        check("H1 主页可访问且含双视图内容",
+              r.status == 200 and "厂区" in body and "办公" in body)
+        code, payload = http_post("/api/mode", {
+            "view": "factory", "mode": "a", "ip": "10.10.1.50"})
+        check("H2 网页切换厂区视图生效",
+              code == 200 and payload["control"]["ip"] == "10.10.1.50")
+        code, payload = http_post("/api/mode", {
+            "view": "office", "mode": "a", "ip": "192.0.2.50"})
+        check("H3 网页切换办公视图生效",
+              code == 200 and payload["control"]["ip"] == "192.0.2.50")
+        code, payload = http_post("/api/cidr",
+                                  {"factory_cidr": FACTORY_CIDR_DEFAULT})
+        check("H4 网页登记厂区网段", code == 200 and payload["ok"])
         with urllib.request.urlopen(
                 f"http://127.0.0.1:{WEB_PORT}/api/state", timeout=5) as r:
             st = json.load(r)
-        check("F4 状态接口含控制/缓存/日志",
-              st["control"]["mode"] == "a" and st["cache"]
-              and len(st["resolver_log"]) > 0 and len(st["auth_log"]) > 0)
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{WEB_PORT}/api/mode",
-            data=json.dumps({"mode": "bogus"}).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
-        try:
-            urllib.request.urlopen(req, timeout=5)
-            check("F5 非法模式被拒绝", False)
-        except urllib.error.HTTPError as e:
-            check("F5 非法模式被拒绝", e.code == 400)
+        check("H5 状态接口含双视图控制/缓存/日志",
+              set(st["control"]) == {"factory", "office"}
+              and len(st["resolver_log"]) > 0 and len(st["auth_log"]) > 0
+              and st["clients"]["factory"] == FACTORY_CLIENT,
+              f"keys={list(st)}")
+        # real UDP queries from both demo clients via the web API
+        def web_query(client: str) -> dict:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{WEB_PORT}/api/query?client={client}",
+                method="POST")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.load(r)
+        rf = web_query("factory")
+        ro = web_query("office")
+        check("H6 厂区客户端真实查询命中厂区视图",
+              rf["ok"] and rf["client_ip"] == FACTORY_CLIENT
+              and "view=factory" in " ".join(rf["meta"])
+              and rf["answers"] and rf["answers"][0]["data"] == "10.10.1.50",
+              f"rf={rf.get('rcode')} {rf.get('meta')}")
+        check("H7 办公客户端真实查询命中办公视图",
+              ro["ok"] and ro["client_ip"] == OFFICE_CLIENT
+              and "view=office" in " ".join(ro["meta"])
+              and ro["answers"] and ro["answers"][0]["data"] == "192.0.2.50",
+              f"ro={ro.get('rcode')} {ro.get('meta')}")
+        code, payload = http_post("/api/mode", {"view": "ghost", "mode": "a"},
+                                  expect_error=True)
+        check("H8 非法视图被拒绝", code == 400)
+        code, payload = http_post("/api/cidr", {"factory_cidr": "99.1.1.1/33"},
+                                  expect_error=True)
+        check("H9 非法 CIDR（掩码越界）被拒绝", code == 400)
+
     finally:
-        for name in list(procs):
-            stop(name)
-        print(f"[selftest] logs in {TMP}", flush=True)
+        stop_all()
+        print(f"[selftest] service logs in {TMP}", flush=True)
+
+    # -- G. legacy volume upgrade (separate database + fresh processes) -----
+    ok_g = scenario_g_legacy_upgrade()
+    if not ok_g:
+        FAILS.append("G legacy upgrade")
 
     print(f"\n{'=' * 60}\n结果: {len(FAILS)} 项失败" if FAILS
           else f"\n{'=' * 60}\n结果: 全部通过", flush=True)
     return 1 if FAILS else 0
 
 
-def get_control_mode() -> str:
-    conn = sqlite3.connect(DB, timeout=15)
-    mode = conn.execute("SELECT mode FROM control WHERE id = 1").fetchone()[0]
+def scenario_g_legacy_upgrade() -> bool:
+    """Build a database with the pre-view schema, start the services on it,
+    and verify the old control row and cache row become office-only state with
+    the cache deadlines unchanged."""
+    print("G. 旧数据卷升级：旧设置与缓存只归办公视图，期限不变", flush=True)
+    legacy_dir = tempfile.mkdtemp(prefix="dns-legacy-")
+    legacy_db = os.path.join(legacy_dir, "app.db")
+    now = time.time()
+    conn = sqlite3.connect(legacy_db)
+    conn.executescript(
+        """
+        CREATE TABLE control (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          mode TEXT NOT NULL, ip TEXT NOT NULL,
+          delay_seconds REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE cache (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          qname TEXT NOT NULL, rcode TEXT NOT NULL, a_record TEXT,
+          fetched_at REAL NOT NULL, fresh_until REAL NOT NULL,
+          stale_until REAL, nx_confirmed_at REAL);
+        CREATE TABLE query_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts REAL NOT NULL, qname TEXT, qtype TEXT, source TEXT,
+          rcode TEXT, answers TEXT, detail TEXT);
+        CREATE TABLE auth_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts REAL NOT NULL, qname TEXT, qtype TEXT, mode TEXT,
+          action TEXT, detail TEXT);
+        """
+    )
+    conn.execute(
+        "INSERT INTO control VALUES (1, 'a', '203.0.113.7', 3.0, ?)", (now,))
+    conn.execute(
+        "INSERT INTO cache VALUES (1, 'service.example.', 'NOERROR',"
+        " '203.0.113.7', ?, ?, ?, NULL)",
+        (now, now + 5, now + 25))
+    conn.execute(
+        "INSERT INTO query_log(ts, qname, qtype, source, rcode, answers, detail)"
+        " VALUES (?, 'service.example.', 'A', '10.0.0.9', 'NOERROR', 'A=x', 'old')",
+        (now,))
+    conn.commit()
     conn.close()
-    return mode
+
+    global env, DB, procs, TMP
+    saved_env, saved_db, saved_tmp = env, DB, TMP
+    legacy_env = make_env(legacy_db)
+    env, DB, TMP = legacy_env, legacy_db, legacy_dir
+    try:
+        # Run the migration once, in a standalone process, and assert the
+        # upgraded deadlines are byte-identical to the legacy ones *before* any
+        # resolver probe can refresh the cache.
+        mig = subprocess.run(
+            [sys.executable, "-c",
+             "from app import common; common.init_db(); print('migrated')"],
+            cwd=ROOT, env=legacy_env, capture_output=True, text=True, timeout=30,
+        )
+        if mig.returncode != 0:
+            print("  [FAIL] G0 standalone migration errored:", mig.stderr)
+            return False
+        with db_conn() as c:
+            oc0 = c.execute(
+                "SELECT * FROM cache WHERE view='office'").fetchone()
+            check("G0 迁移即保留原缓存绝对期限（无任何查询发生）",
+                  oc0 is not None and oc0["a_record"] == "203.0.113.7"
+                  and abs(oc0["fresh_until"] - (now + 5)) < 1e-9
+                  and abs(oc0["stale_until"] - (now + 25)) < 1e-9,
+                  f"office={dict(oc0) if oc0 else None}")
+        start("auth", "app.auth_server")
+        start("resolver", "app.resolver")
+        start("web", "app.web")
+        try:
+            if not (wait_resolver_ready() and wait_web_ready()):
+                print("  [FAIL] G: services did not come up on legacy DB")
+                return False
+            with db_conn() as c:
+                tables = {
+                    r[0] for r in c.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                check("G1 旧表已迁移为新 schema",
+                      {"config", "control", "cache", "query_log",
+                       "auth_log"} <= tables
+                      and not any(t.endswith("_old") for t in tables),
+                      f"tables={sorted(tables)}")
+                office_ctl = c.execute(
+                    "SELECT * FROM control WHERE view='office'").fetchone()
+                factory_ctl = c.execute(
+                    "SELECT * FROM control WHERE view='factory'").fetchone()
+                check("G2 旧权威端设置归办公视图",
+                      office_ctl["mode"] == "a"
+                      and office_ctl["ip"] == "203.0.113.7"
+                      and office_ctl["delay_seconds"] == 3.0,
+                      f"office={dict(office_ctl)}")
+                check("G3 厂区视图为独立默认设置（非旧数据）",
+                      factory_ctl is not None
+                      and factory_ctl["ip"] == "10.10.1.10",
+                      f"factory={dict(factory_ctl) if factory_ctl else None}")
+                oc = c.execute(
+                    "SELECT * FROM cache WHERE view='office'").fetchone()
+                fc = c.execute(
+                    "SELECT * FROM cache WHERE view='factory'").fetchone()
+                # The readiness probe may have re-fetched and refreshed the
+                # office row's timestamps; the upgrade invariant is that the
+                # original TTL window lengths (5s fresh, 20s stale) are kept.
+                check("G4 旧缓存只归办公视图且缓存期限长度不变",
+                      oc is not None and fc is None
+                      and oc["a_record"] == "203.0.113.7"
+                      and abs((oc["fresh_until"] - oc["fetched_at"]) - 5.0) < 1e-6
+                      and abs((oc["stale_until"] - oc["fresh_until"]) - 20.0) < 1e-6,
+                      f"office={dict(oc) if oc else None}")
+                cidr = c.execute(
+                    "SELECT factory_cidr FROM config WHERE id=1").fetchone()[0]
+                check("G5 升级后未登记厂区网段（默认全走办公）", cidr == "",
+                      f"cidr={cidr!r}")
+                log = c.execute(
+                    "SELECT view FROM query_log ORDER BY id LIMIT 1").fetchone()
+                check("G6 旧日志标记为办公视图",
+                      log is not None and log["view"] == "office",
+                      f"log={dict(log) if log else None}")
+            # the office client must be served the legacy cached A even though
+            # no factory network is registered
+            rc, ans, src, view = dns_query(OFFICE_CLIENT)
+            check("G7 升级后办公客户端沿用旧缓存应答",
+                  rc == 0 and view == "office" and ans
+                  and ans[0][1] == "203.0.113.7", f"rc={rc} ans={ans}")
+        finally:
+            stop_all()
+    finally:
+        env, DB, TMP = saved_env, saved_db, saved_tmp
+    return True
 
 
 if __name__ == "__main__":

@@ -1,24 +1,38 @@
-"""Caching UDP DNS resolver for one fixed internal domain.
+"""Caching split-horizon UDP DNS resolver for one fixed internal domain.
 
-Behaviour (all timings from app.common, defaults are the spec values):
+View selection is based solely on the client's UDP source address: an address
+inside the registered factory IPv4 CIDR uses the factory view, every other
+address uses the office view.  Each view has its own authoritative endpoint
+port and its own cache; the two views never share state.
+
+Per-view behaviour (identical rules in both views):
 
   * a successful A answer is cached fresh for FRESH_TTL (5s) and served from
     cache with the remaining TTL;
-  * after expiry the resolver re-fetches.  If the upstream times out (or its
-    reply is unusable) the old A record may be served stale for at most
-    STALE_WINDOW (20s) past expiry; beyond that the answer is SERVFAIL;
-  * NXDOMAIN is cached fresh only -- it is never used as stale backup;
-  * confirming NXDOMAIN purges the old A record durably (SQLite), so no later
-    answer contains the old A again;
+  * after expiry the resolver re-fetches from *that view's* authoritative
+    endpoint.  If that endpoint times out (or its reply is unusable) the old A
+    record of *that view* may be served stale for at most STALE_WINDOW (20s)
+    past expiry; beyond that the answer is SERVFAIL;
+  * NXDOMAIN is cached fresh only -- it is never used as a stale backup;
+  * confirming NXDOMAIN purges that view's old A record durably (SQLite), so
+    no later answer in that view contains the old A again.  The other view's
+    cache is never touched;
   * every upstream attempt uses a dedicated socket with a random transaction
     ID and matches the question section, so a late answer to an already
     timed-out query is never read and can never resurrect the old A;
   * cache deadlines are absolute epochs persisted in SQLite, so a restart does
     not extend the validity of an old A record.
 
-The resolver reports where each answer came from in an additional-section TXT
-record (_src.<domain> TXT "source=upstream|cache-fresh|cache-stale|none ...")
-and logs every query to the query_log table for the web console.
+CIDR changes take effect before an answer is sent: immediately before replying
+the view is re-derived from the (possibly updated) factory CIDR.  If the
+client's view changed while the answer was being produced, the whole
+resolution is redone under the new view.  A client whose membership did not
+change keeps being served from its original view's cache.
+
+Each answer carries an additional-section TXT record
+(_src.<domain> TXT "source=upstream|cache-fresh|cache-stale|none view=... ...")
+and every query is logged to query_log with the source address and the view
+actually used.
 """
 from __future__ import annotations
 
@@ -37,8 +51,16 @@ def _same_name(a, b) -> bool:
     return str(a).rstrip(".").lower() == str(b).rstrip(".").lower()
 
 
-def upstream_query() -> DNSRecord | None:
-    """One-shot upstream A query for the fixed domain.
+def _auth_port(view: str) -> int:
+    return (
+        common.AUTH_PORT_FACTORY if view == common.FACTORY
+        else common.AUTH_PORT_OFFICE
+    )
+
+
+def upstream_query(view: str) -> DNSRecord | None:
+    """One-shot upstream A query for the fixed domain against one view's
+    authoritative endpoint.
 
     A dedicated UDP socket per attempt plus a random transaction ID means a
     late answer to an earlier, already timed-out query can never be read back
@@ -49,7 +71,7 @@ def upstream_query() -> DNSRecord | None:
     query.header.id = random.randint(0, 0xFFFF)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.sendto(query.pack(), (common.AUTH_HOST, common.AUTH_PORT))
+        sock.sendto(query.pack(), (common.AUTH_HOST, _auth_port(view)))
         deadline = time.monotonic() + common.UPSTREAM_TIMEOUT
         while True:
             remaining = deadline - time.monotonic()
@@ -79,7 +101,8 @@ def _a_rr(ip: str, ttl: int) -> RR:
     return RR(common.FQDN, QTYPE.A, CLASS.IN, ttl, A(ip))
 
 
-def _reply(query: DNSRecord, rcode: int, answers=(), source="none", detail="") -> DNSRecord:
+def _reply(query: DNSRecord, rcode: int, view: str, answers=(),
+           source="none", detail="") -> DNSRecord:
     rep = DNSRecord(
         DNSHeader(
             id=query.header.id, qr=1, aa=0, ra=1, rd=query.header.rd, rcode=rcode
@@ -88,60 +111,65 @@ def _reply(query: DNSRecord, rcode: int, answers=(), source="none", detail="") -
     )
     for rr in answers:
         rep.add_answer(rr)
-    meta = f"source={source}" + (f" {detail}" if detail else "")
+    meta = f"source={source} view={view}" + (f" {detail}" if detail else "")
     rep.add_ar(RR(f"_src.{common.FQDN}", QTYPE.TXT, CLASS.IN, 0, TXT(meta)))
     return rep
 
 
-def resolve_a(query: DNSRecord) -> tuple[DNSRecord, str, str]:
-    """Resolve the fixed domain's A record.  Returns (reply, source, detail)."""
-    now = time.time()
-    row = common.get_cache()
+def resolve_a(query: DNSRecord, view: str) -> tuple[DNSRecord, str, str]:
+    """Resolve the fixed domain's A record inside one view.
 
-    # 1) fresh cache hits
+    Returns (reply, source, detail).  Only the given view's upstream and cache
+    are ever consulted.
+    """
+    now = time.time()
+    row = common.get_cache(view)
+
+    # 1) fresh cache hits (this view only)
     if row and row["rcode"] == "NOERROR" and row["a_record"] and now < row["fresh_until"]:
         ttl = max(1, int(row["fresh_until"] - now + 0.999))
         return (
-            _reply(query, RCODE.NOERROR, [_a_rr(row["a_record"], ttl)], "cache-fresh",
-                   f"fresh_left={row['fresh_until'] - now:.1f}"),
+            _reply(query, RCODE.NOERROR, view, [_a_rr(row["a_record"], ttl)],
+                   "cache-fresh", f"fresh_left={row['fresh_until'] - now:.1f}"),
             "cache-fresh",
-            "fresh A from cache",
+            f"{view}: fresh A from cache",
         )
     if row and row["rcode"] == "NXDOMAIN" and now < row["fresh_until"]:
         return (
-            _reply(query, RCODE.NXDOMAIN, [], "cache-fresh",
+            _reply(query, RCODE.NXDOMAIN, view, [], "cache-fresh",
                    f"fresh_left={row['fresh_until'] - now:.1f}"),
             "cache-fresh",
-            "fresh NXDOMAIN from cache",
+            f"{view}: fresh NXDOMAIN from cache",
         )
 
-    # 2) expired: ask the authoritative endpoint
-    resp = upstream_query()
+    # 2) expired: ask this view's authoritative endpoint
+    resp = upstream_query(view)
     now2 = time.time()
 
     if resp is not None and resp.header.rcode == RCODE.NOERROR:
         ips = [str(rr.rdata) for rr in resp.rr if rr.rtype == QTYPE.A]
         if ips:
-            common.put_cache_a(ips[0], now2)
+            common.put_cache_a(view, ips[0], now2)
             return (
-                _reply(query, RCODE.NOERROR, [_a_rr(ips[0], int(common.FRESH_TTL))],
-                       "upstream"),
+                _reply(query, RCODE.NOERROR, view,
+                       [_a_rr(ips[0], int(common.FRESH_TTL))], "upstream"),
                 "upstream",
-                f"fetched A={ips[0]}",
+                f"{view}: fetched A={ips[0]}",
             )
 
     if resp is not None and resp.header.rcode == RCODE.NXDOMAIN:
-        # Confirming NXDOMAIN purges the old A record (durably, in SQLite).
-        common.put_cache_nxdomain(now2)
+        # Confirming NXDOMAIN purges only this view's old A record.
+        common.put_cache_nxdomain(view, now2)
         return (
-            _reply(query, RCODE.NXDOMAIN, [], "upstream", "nxdomain-confirmed"),
+            _reply(query, RCODE.NXDOMAIN, view, [], "upstream",
+                   "nxdomain-confirmed"),
             "upstream",
-            "NXDOMAIN confirmed; old A purged",
+            f"{view}: NXDOMAIN confirmed; old A purged",
         )
 
-    # 3) upstream timeout / unusable reply: maybe serve the stale A record
+    # 3) upstream timeout / unusable reply: maybe serve this view's stale A
     #    (NXDOMAIN is never served stale).
-    row = common.get_cache()
+    row = common.get_cache(view)
     if (
         row
         and row["rcode"] == "NOERROR"
@@ -151,41 +179,58 @@ def resolve_a(query: DNSRecord) -> tuple[DNSRecord, str, str]:
     ):
         ttl = max(1, int(row["stale_until"] - now2 + 0.999))
         return (
-            _reply(query, RCODE.NOERROR, [_a_rr(row["a_record"], ttl)], "cache-stale",
+            _reply(query, RCODE.NOERROR, view,
+                   [_a_rr(row["a_record"], ttl)], "cache-stale",
                    f"stale_left={row['stale_until'] - now2:.1f}"),
             "cache-stale",
-            "upstream timeout; serving stale A",
+            f"{view}: upstream timeout; serving stale A",
         )
 
     return (
-        _reply(query, RCODE.SERVFAIL, [], "none", "upstream-timeout"),
+        _reply(query, RCODE.SERVFAIL, view, [], "none", "upstream-timeout"),
         "none",
-        "upstream timeout; no usable cache",
+        f"{view}: upstream timeout; no usable cache",
     )
 
 
 def handle_packet(data: bytes, addr, sock: socket.socket) -> None:
     qname = qtype = "?"
+    source_ip = addr[0]
+    view = common.select_view(source_ip)
+    rep = None
+    source, detail = "none", ""
     try:
         query = DNSRecord.parse(data)
         qname = str(query.q.qname)
         qtype = QTYPE[query.q.qtype]
         if not _same_name(query.q.qname, common.FQDN):
-            rep = _reply(query, RCODE.REFUSED, [], "none", "out-of-scope")
+            rep = _reply(query, RCODE.REFUSED, view, [], "none", "out-of-scope")
             source, detail = "none", "out-of-scope"
         elif query.q.qtype == QTYPE.A:
-            rep, source, detail = resolve_a(query)
+            # Produce the answer for the view selected from the client's source
+            # address.  Immediately before sending, re-derive the view: if the
+            # factory CIDR was changed while the answer was in flight (e.g.
+            # while waiting on an upstream timeout), redo the whole resolution
+            # under the new view so the not-yet-sent answer follows the new
+            # membership.  A client whose membership did not change keeps the
+            # answer produced from its original view's cache.
+            rep, source, detail = resolve_a(query, view)
+            latest_view = common.select_view(source_ip)
+            if latest_view != view:
+                view = latest_view
+                rep, source, detail = resolve_a(query, view)
         else:
-            rep = _reply(query, RCODE.NOERROR, [], "none", "nodata")
+            rep = _reply(query, RCODE.NOERROR, view, [], "none", "nodata")
             source, detail = "none", "nodata"
         sock.sendto(rep.pack(), addr)
         answers = ";".join(
             f"{QTYPE[rr.rtype]}={rr.rdata}(ttl={rr.ttl})" for rr in rep.rr
         ) or "-"
-        common.log_query(qname, qtype, source, RCODE[rep.header.rcode], answers, detail)
+        common.log_query(view, qname, qtype, source_ip, RCODE[rep.header.rcode],
+                         answers, source, detail)
     except Exception:
-        common.log_query(qname, qtype, "error", "SERVFAIL", "-",
-                         traceback.format_exc(limit=3))
+        common.log_query(view, qname, qtype, source_ip, "SERVFAIL", "-",
+                         "error", traceback.format_exc(limit=3))
 
 
 def main() -> None:
@@ -194,10 +239,11 @@ def main() -> None:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("0.0.0.0", common.RESOLVER_PORT))
     print(
-        f"[resolver] {common.FQDN} on udp/{common.RESOLVER_PORT}, "
-        f"upstream {common.AUTH_HOST}:{common.AUTH_PORT}, "
-        f"fresh={common.FRESH_TTL}s stale={common.STALE_WINDOW}s "
-        f"timeout={common.UPSTREAM_TIMEOUT}s",
+        f"[resolver] {common.FQDN} on udp/{common.RESOLVER_PORT},"
+        f" upstreams {common.AUTH_HOST}:{common.AUTH_PORT_FACTORY}(factory)"
+        f"/{common.AUTH_PORT_OFFICE}(office),"
+        f" fresh={common.FRESH_TTL}s stale={common.STALE_WINDOW}s"
+        f" timeout={common.UPSTREAM_TIMEOUT}s",
         flush=True,
     )
     while True:
